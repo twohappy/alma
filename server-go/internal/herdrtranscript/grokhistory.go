@@ -19,11 +19,13 @@ import (
 
 // grok-history.ts: Grok Build's sessions as a chat.
 //
-// Grok Build (`grok`) keeps each session in its own folder,
+// Older Grok Build versions keep each session in its own folder,
 // `~/.grok/sessions/<the folder it ran in, URL-encoded>/<session id>/`:
 // `chat_history.jsonl` holds the conversation in OpenAI's chat shape,
 // `summary.json` its folder and title, and `rewind_points.jsonl` when each
-// prompt was sent. The lines are read into Claude Code's transcript lines,
+// prompt was sent. Since 1.0.97 Grok Build writes Claude-style messages to
+// `~/.grok/agent-host/projects/<project slug>/agent-transcripts/<id>/<id>.jsonl`.
+// Both formats are read into Claude Code's transcript lines,
 // written to a copy the chat follows as it follows Claude Code's file; the
 // copy only grows, so the byte offsets the chat holds stay good.
 
@@ -202,10 +204,79 @@ func grokSummaryOf(dir string) *jsonx.Object {
 	return grokObj(v)
 }
 
+func grokLegacyHistory(dir string) string { return filepath.Join(dir, "chat_history.jsonl") }
+
+func grokAgentHostHistory(dir string) string {
+	return filepath.Join(dir, filepath.Base(dir)+".jsonl")
+}
+
+func grokHistoryFile(dir string) (string, os.FileInfo) {
+	file := grokLegacyHistory(dir)
+	info, err := os.Stat(file)
+	if os.IsNotExist(err) {
+		file = grokAgentHostHistory(dir)
+		info, err = os.Stat(file)
+	}
+	if err != nil {
+		return "", nil
+	}
+	return file, info
+}
+
+// grokAgentHostMessage cleans user text and normalizes tool calls in a
+// Claude-style message from agent-transcripts.
+func grokAgentHostMessage(row *jsonx.Object, role string) *jsonx.Object {
+	message, _ := row.Val("message").(*jsonx.Object)
+	if message == nil {
+		return nil
+	}
+	content := message.Val("content")
+	var blocks []any
+	switch role {
+	case "user":
+		for _, raw := range blocksOf(content) {
+			block := grokObj(raw)
+			if block.Val("type") == "tool_result" && grokStr(block.Val("tool_use_id")) != "" {
+				blocks = append(blocks, block)
+			}
+		}
+		if text, ok := GrokUserText(obj("content", content, "synthetic_reason", row.Val("synthetic_reason"))); ok {
+			if len(blocks) == 0 {
+				return obj("role", role, "content", text)
+			}
+			blocks = append(blocks, obj("type", "text", "text", text))
+		}
+	case "assistant":
+		for _, raw := range blocksOf(content) {
+			block := grokObj(raw)
+			switch block.Val("type") {
+			case "text", "thinking":
+				field := grokStr(block.Val("type"))
+				if jsonx.TrimJS(grokStr(block.Val(field))) != "" {
+					blocks = append(blocks, block)
+				}
+			case "tool_use":
+				if id := grokStr(block.Val("id")); id != "" {
+					name, input := GrokTool(grokStr(block.Val("name")), grokArgs(block.Val("input")))
+					blocks = append(blocks, obj("type", "tool_use", "id", id, "name", name, "input", input))
+				}
+			}
+		}
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	return obj("role", role, "model", orUndef(grokStr(message.Val("model"))), "content", blocks)
+}
+
 // GrokLines is grokLines: a session folder's chat as transcript lines,
-// oldest first; ok=false when it has no chat_history.jsonl to read.
+// oldest first; ok=false when it has no history file to read.
 func GrokLines(dir string) ([]GrokLine, bool) {
-	b, err := os.ReadFile(filepath.Join(dir, "chat_history.jsonl"))
+	file, _ := grokHistoryFile(dir)
+	if file == "" {
+		return nil, false
+	}
+	b, err := os.ReadFile(file)
 	if err != nil {
 		return nil, false
 	}
@@ -249,6 +320,15 @@ func GrokLines(dir string) ([]GrokLine, bool) {
 			out = append(out, GrokLine{Key: k, Line: line("assistant", k, msg)})
 		}
 		switch grokStr(o.Val("type")) {
+		case "":
+			role := grokStr(o.Val("role"))
+			if msg := grokAgentHostMessage(o, role); msg != nil {
+				entry := line(role, key, msg)
+				if timestamp := grokStr(o.Val("timestamp")); timestamp != "" {
+					entry.Set("timestamp", timestamp)
+				}
+				out = append(out, GrokLine{Key: key, Line: entry})
+			}
 		case "user":
 			if idx, ok := o.Val("prompt_index").(float64); ok {
 				if t, ok := times[idx]; ok {
@@ -347,17 +427,26 @@ func GrokSessionDir(id, sessions string) (string, bool) {
 	if !reGrokSessionID.MatchString(id) {
 		return "", false
 	}
-	projects, err := readdirNames(sessions)
-	if err != nil {
-		return "", false
-	}
+	projects, _ := readdirNames(sessions)
 	for _, p := range projects {
 		dir := filepath.Join(sessions, p, id)
-		if _, err := os.Stat(filepath.Join(dir, "chat_history.jsonl")); err == nil {
+		if _, err := os.Stat(grokLegacyHistory(dir)); err == nil {
+			return dir, true
+		}
+	}
+	agentProjects := grokAgentHostProjects(sessions)
+	projects, _ = readdirNames(agentProjects)
+	for _, p := range projects {
+		dir := filepath.Join(agentProjects, p, "agent-transcripts", id)
+		if _, err := os.Stat(grokAgentHostHistory(dir)); err == nil {
 			return dir, true
 		}
 	}
 	return "", false
+}
+
+func grokAgentHostProjects(sessions string) string {
+	return filepath.Join(filepath.Dir(sessions), "agent-host", "projects")
 }
 
 // readdirNames is fs.readdirSync: the names, sorted as libuv sorts them.
@@ -386,7 +475,7 @@ func GrokSessionIn(cwd string, since float64, sessions string, win bool) (string
 }
 
 // GrokSessionCandidate is one of Grok's sessions in a folder, with when its
-// chat_history.jsonl was last written (ms).
+// history file was last written (ms).
 type GrokSessionCandidate struct {
 	ID      string
 	Written float64
@@ -398,10 +487,6 @@ func GrokSessionsIn(cwd, sessions string, win bool) []GrokSessionCandidate {
 	if cwd == "" {
 		return nil
 	}
-	projects, err := readdirNames(sessions)
-	if err != nil {
-		return nil
-	}
 	realCwd := ""
 	if !win {
 		if r, err := filepath.EvalSymlinks(cwd); err == nil && r != "" && !GrokSameDir(r, cwd, false) {
@@ -409,28 +494,39 @@ func GrokSessionsIn(cwd, sessions string, win bool) []GrokSessionCandidate {
 		}
 	}
 	var out []GrokSessionCandidate
-	for _, p := range projects {
-		dir, ok := grokDecodeDir(p)
-		if !ok || dir == "" {
-			continue
-		}
-		if !GrokSameDir(dir, cwd, win) && (realCwd == "" || !GrokSameDir(dir, realCwd, false)) {
-			continue
-		}
-		ids, err := readdirNames(filepath.Join(sessions, p))
-		if err != nil {
-			continue
-		}
+	listed := map[string]bool{}
+	addProject := func(project string, historyFile func(string) string, skipListed bool) {
+		ids, _ := readdirNames(project)
 		for _, id := range ids {
-			if !reGrokSessionID.MatchString(id) {
+			if (skipListed && listed[id]) || !reGrokSessionID.MatchString(id) {
 				continue
 			}
-			fi, err := os.Stat(filepath.Join(sessions, p, id, "chat_history.jsonl"))
+			fi, err := os.Stat(historyFile(filepath.Join(project, id)))
 			if err != nil {
 				continue
 			}
+			listed[id] = true
 			out = append(out, GrokSessionCandidate{ID: id, Written: mtimeMs(fi)})
 		}
+	}
+	projects, _ := readdirNames(sessions)
+	for _, p := range projects {
+		dir, ok := grokDecodeDir(p)
+		if ok && dir != "" && (GrokSameDir(dir, cwd, win) || (realCwd != "" && GrokSameDir(dir, realCwd, false))) {
+			addProject(filepath.Join(sessions, p), grokLegacyHistory, false)
+		}
+	}
+	for _, dir := range []string{cwd, realCwd} {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		// Encode the cwd directly: a dash can also be part of a folder name.
+		slug := strings.ReplaceAll(strings.TrimPrefix(filepath.ToSlash(abs), "/"), "/", "-")
+		addProject(filepath.Join(grokAgentHostProjects(sessions), slug, "agent-transcripts"), grokAgentHostHistory, true)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Written > out[j].Written })
 	return out
@@ -551,18 +647,18 @@ type grokFound struct {
 }
 
 func grokStampOf(dir string) (string, bool) {
-	st := func(f string) string {
-		fi, err := os.Stat(filepath.Join(dir, f))
-		if err != nil {
-			return "-"
-		}
-		return jsonx.FormatNumber(mtimeMs(fi)) + ":" + strconv.FormatInt(fi.Size(), 10)
-	}
-	chat := st("chat_history.jsonl")
-	if chat == "-" {
+	file, info := grokHistoryFile(dir)
+	if info == nil {
 		return "", false
 	}
-	return chat + "/" + st("rewind_points.jsonl"), true
+	stamp := func(fi os.FileInfo) string {
+		return jsonx.FormatNumber(mtimeMs(fi)) + ":" + strconv.FormatInt(fi.Size(), 10)
+	}
+	rewind := "-"
+	if fi, err := os.Stat(filepath.Join(dir, "rewind_points.jsonl")); err == nil {
+		rewind = stamp(fi)
+	}
+	return file + "/" + stamp(info) + "/" + rewind, true
 }
 
 // copyKeysOf is keysOf: what the copy file has, read again only when its
