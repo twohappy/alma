@@ -64,10 +64,105 @@ func farFolderScript(dir string) (string, bool) {
 	return "cd -- " + at + " 2>/dev/null || exit 3\npwd\n", true
 }
 
+func isWinDrivePath(p string) bool {
+	return len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func isWinUNCPath(p string) bool {
+	if !strings.HasPrefix(p, `\\`) {
+		return false
+	}
+	server, after, ok := strings.Cut(p[2:], `\`)
+	if !ok || server == "" {
+		return false
+	}
+	share, _, _ := strings.Cut(after, `\`)
+	return share != ""
+}
+
+func isWinAbsPath(p string) bool {
+	return isWinDrivePath(p) || isWinUNCPath(p)
+}
+
+func safeWinCmdPath(p string) bool {
+	return !strings.ContainsAny(p, "\"%\r\n\x00")
+}
+
+// farFolderWinScript prints the folder dir names on a remote Windows machine
+// via cmd.exe (herdr-core's shell_line runs `cmd.exe /d /s /c <line>`).
+// "" and "~" are %USERPROFILE%, "~/x" and "~\x" are under it. Drive paths
+// use `if exist ... (cd /d ... && cd) else (exit /b 3)` so cmd prints the
+// resolved path with no `2>nul` redirection (which POSIX sh would turn into
+// a literal file named "nul"); UNC paths print OK because cmd cannot cd to
+// a UNC directory. Returns ok=false for paths that are not Windows paths or
+// cannot be quoted safely for cmd.exe.
+func farFolderWinScript(dir string) (line, unc string, ok bool) {
+	switch {
+	case dir == "" || dir == "~":
+		return `if exist "%USERPROFILE%\" (cd /d "%USERPROFILE%" && cd) else (exit /b 3)`, "", true
+	case strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`):
+		sub := strings.ReplaceAll(dir[2:], "/", `\`)
+		if !safeWinCmdPath(sub) {
+			return "", "", false
+		}
+		target := strings.TrimRight(`%USERPROFILE%\`+sub, `\`)
+		return `if exist "` + target + `\" (cd /d "` + target + `" && cd) else (exit /b 3)`, "", true
+	case isWinDrivePath(dir):
+		win := strings.ReplaceAll(dir, "/", `\`)
+		if !safeWinCmdPath(win) {
+			return "", "", false
+		}
+		check := strings.TrimRight(win, `\`) + `\`
+		return `if exist "` + check + `" (cd /d "` + win + `" && cd) else (exit /b 3)`, "", true
+	case isWinUNCPath(dir):
+		win := strings.ReplaceAll(dir, "/", `\`)
+		if !safeWinCmdPath(win) {
+			return "", "", false
+		}
+		check := strings.TrimRight(win, `\`) + `\`
+		return `if exist "` + check + `" (echo OK) else (exit /b 3)`, win, true
+	default:
+		return "", "", false
+	}
+}
+
+func parseWinFolderOut(res MachineResult, unc string) (string, bool) {
+	if res.Code != 0 {
+		return "", false
+	}
+	out := strings.TrimRight(string(res.Stdout), "\r\n")
+	if unc != "" && out == "OK" {
+		return unc, true
+	}
+	if isWinAbsPath(out) {
+		return strings.ReplaceAll(out, "/", `\`), true
+	}
+	if msysDriveRe.MatchString(out) {
+		return windowsPathOfMsys(out), true
+	}
+	return "", false
+}
+
 // farFolder is dir on machine as an absolute path there. Herdr Core starts a
 // shell in the folder as it is given, so "~/app" was a folder named "~".
+// Remote POSIX machines run farFolderScript; Windows machines (whose
+// herdr-core runs machine.exec through cmd.exe) run farFolderWinScript.
 func (s *CoreSource) farFolder(machine, dir string) (string, error) {
 	none := &RPCError{Code: "no_such_folder", Message: "no folder " + dir + " on " + machine}
+	if isWinAbsPath(dir) || strings.HasPrefix(dir, `~\`) {
+		line, unc, ok := farFolderWinScript(dir)
+		if !ok {
+			return "", none
+		}
+		res, err := s.exec(machine, line, 20)
+		if err != nil {
+			return "", err
+		}
+		if out, ok := parseWinFolderOut(res, unc); ok {
+			return out, nil
+		}
+		return "", none
+	}
 	line, ok := farFolderScript(dir)
 	if !ok {
 		return "", none
@@ -76,11 +171,27 @@ func (s *CoreSource) farFolder(machine, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out := strings.TrimSuffix(string(res.Stdout), "\n")
-	if res.Code != 0 || !strings.HasPrefix(out, "/") {
-		return "", none
+	out := strings.TrimRight(string(res.Stdout), "\r\n")
+	if res.Code == 0 {
+		if isWinAbsPath(out) {
+			return strings.ReplaceAll(out, "/", `\`), nil
+		}
+		if strings.HasPrefix(out, "/") {
+			return out, nil
+		}
 	}
-	return out, nil
+	if dir == "" || dir == "~" || strings.HasPrefix(dir, "~/") {
+		if wline, unc, ok := farFolderWinScript(dir); ok {
+			wres, werr := s.exec(machine, wline, 20)
+			if werr != nil {
+				return "", werr
+			}
+			if wout, ok := parseWinFolderOut(wres, unc); ok {
+				return wout, nil
+			}
+		}
+	}
+	return "", none
 }
 
 // createOn is workspace.create with a machine: a workspace in a folder of

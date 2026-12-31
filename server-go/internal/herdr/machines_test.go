@@ -413,3 +413,182 @@ func TestComputers(t *testing.T) {
 		t.Error("ran without a core")
 	}
 }
+
+func TestFarFolderWindowsPaths(t *testing.T) {
+	t.Run("drive path and empty home via cmd.exe stdout", func(t *testing.T) {
+		var lines []string
+		src := &CoreSource{exec: func(machine, line string, _ int) (MachineResult, error) {
+			lines = append(lines, line)
+			if machine != "server-2022" {
+				t.Fatalf("machine = %q", machine)
+			}
+			switch {
+			case strings.Contains(line, `cd /d "C:\Users\Administrator\Desktop\RackCloudSaleKVM-8\control-service-kvm"`):
+				return MachineResult{Code: 0, Stdout: []byte("C:\\Users\\Administrator\\Desktop\\RackCloudSaleKVM-8\\control-service-kvm\r\n")}, nil
+			case strings.Contains(line, `cd /d "C:\Users\Administrator\proj"`):
+				return MachineResult{Code: 0, Stdout: []byte("C:/Users/Administrator/proj\n")}, nil
+			case strings.Contains(line, `cd /d "C:\"`):
+				return MachineResult{Code: 0, Stdout: []byte("C:\\\r\n")}, nil
+			case strings.Contains(line, `cd /d "%USERPROFILE%"`):
+				return MachineResult{Code: 0, Stdout: []byte("C:\\Users\\Administrator\r\n")}, nil
+			case strings.Contains(line, `cd /d "%USERPROFILE%\Desktop\app"`):
+				return MachineResult{Code: 0, Stdout: []byte("C:\\Users\\Administrator\\Desktop\\app\r\n")}, nil
+			case strings.Contains(line, `if exist "\\wsl.localhost\Ubuntu\home\me\"`):
+				return MachineResult{Code: 0, Stdout: []byte("OK\r\n")}, nil
+			default:
+				// Simulate cmd.exe rejecting POSIX sh syntax.
+				return MachineResult{Code: 1}, nil
+			}
+		}}
+		cases := map[string]string{
+			`C:\Users\Administrator\Desktop\RackCloudSaleKVM-8\control-service-kvm`: `C:\Users\Administrator\Desktop\RackCloudSaleKVM-8\control-service-kvm`,
+			"C:/Users/Administrator/proj":                                           `C:\Users\Administrator\proj`,
+			`C:\`:                                                                   `C:\`,
+			"C:/":                                                                   `C:\`,
+			"":                                                                      `C:\Users\Administrator`,
+			"~":                                                                     `C:\Users\Administrator`,
+			"~/Desktop/app":                                                         `C:\Users\Administrator\Desktop\app`,
+			`~\Desktop\app`:                                                         `C:\Users\Administrator\Desktop\app`,
+			`\\wsl.localhost\Ubuntu\home\me`:                                        `\\wsl.localhost\Ubuntu\home\me`,
+		}
+		for in, want := range cases {
+			got, err := src.farFolder("server-2022", in)
+			if err != nil {
+				t.Errorf("farFolder(%q): unexpected err: %v", in, err)
+				continue
+			}
+			if got != want {
+				t.Errorf("farFolder(%q) = %q, want %q", in, got, want)
+			}
+		}
+		if len(lines) == 0 {
+			t.Fatal("expected remote exec calls")
+		}
+	})
+
+	t.Run("forward-slash Windows pwd and MSYS path normalized", func(t *testing.T) {
+		src := &CoreSource{exec: func(_, _ string, _ int) (MachineResult, error) {
+			return MachineResult{Code: 0, Stdout: []byte("C:/Users/Administrator\n")}, nil
+		}}
+		for _, in := range []string{`C:\Users\Administrator`, ""} {
+			got, err := src.farFolder("server-2022", in)
+			if err != nil {
+				t.Fatalf("farFolder(%q): %v", in, err)
+			}
+			if got != `C:\Users\Administrator` {
+				t.Fatalf("farFolder(%q) = %q, want C:\\Users\\Administrator", in, got)
+			}
+		}
+
+		msys := &CoreSource{exec: func(_, _ string, _ int) (MachineResult, error) {
+			return MachineResult{Code: 0, Stdout: []byte("/c/Users/Administrator/app\n")}, nil
+		}}
+		got, err := msys.farFolder("server-2022", `C:\Users\Administrator\app`)
+		if err != nil {
+			t.Fatalf("farFolder MSYS: %v", err)
+		}
+		if got != `C:\Users\Administrator\app` {
+			t.Fatalf("farFolder MSYS = %q, want C:\\Users\\Administrator\\app", got)
+		}
+	})
+
+	t.Run("rejects unsafe cmd chars and nonexistent or relative paths", func(t *testing.T) {
+		calls := 0
+		src := &CoreSource{exec: func(_, _ string, _ int) (MachineResult, error) {
+			calls++
+			return MachineResult{Code: 1}, nil
+		}}
+		for _, in := range []string{
+			`C:\bad"path`,
+			`C:\%COMSPEC%`,
+			"C:\\bad\npath",
+			`\\srv\share\bad"dir`,
+			`C:relative`,
+			"proj",
+			`C:\Users\Administrator\missing`,
+			`\\wsl.localhost\Ubuntu\missing`,
+		} {
+			_, err := src.farFolder("server-2022", in)
+			var e *RPCError
+			if !errors.As(err, &e) || e.Code != "no_such_folder" {
+				t.Errorf("farFolder(%q): err = %v, want no_such_folder", in, err)
+			}
+		}
+		if calls != 2 {
+			t.Errorf("exec called %d times, want 2 (only the missing drive and UNC paths)", calls)
+		}
+	})
+
+	t.Run("POSIX fallback leaves no nul file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX sh test")
+		}
+		tmp := t.TempDir()
+		src := &CoreSource{exec: func(_, line string, _ int) (MachineResult, error) {
+			cmd := exec.Command("/bin/sh", "-c", line)
+			cmd.Dir = tmp
+			cmd.Env = []string{"HOME=" + tmp, "PATH=/usr/bin:/bin", "SHELL=/bin/sh"}
+			out, err := cmd.Output()
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				return MachineResult{Code: ee.ExitCode(), Stdout: out}, nil
+			}
+			return MachineResult{Stdout: out}, err
+		}}
+		_, err := src.farFolder("box", "~/nope")
+		var e *RPCError
+		if !errors.As(err, &e) || e.Code != "no_such_folder" {
+			t.Fatalf("err = %v, want no_such_folder", err)
+		}
+		if _, err := os.Stat(filepath.Join(tmp, "nul")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fallback created nul file in remote cwd: %v", err)
+		}
+	})
+
+	t.Run("workspace.create on remote Windows machine", func(t *testing.T) {
+		h := &machinesHC{refuse: map[string]error{}, parentHC: &parentHC{ccallHC: &ccallHC{
+			doc:       obj("value", obj("spaces", []any{}), "version", 1.0),
+			terminals: []any{},
+			machines: []any{
+				obj("name", "server-2022", "target", "Administrator@server-2022", "state", "connected", "version", "0.1.23", "id", "w1"),
+			},
+		}}}
+		n := 0
+		src := NewCoreSource(h, CoreSourceOptions{
+			Home:       t.TempDir(),
+			AppRunning: func() bool { return true },
+			Now:        func() float64 { return 1_000 },
+			Hex:        func() string { n++; return "020" + string(rune('0'+n)) },
+			MachineExec: func(_, line string, _ int) (MachineResult, error) {
+				switch {
+				case strings.Contains(line, `cd /d "C:\Users\Administrator\app"`):
+					return MachineResult{Code: 0, Stdout: []byte("C:\\Users\\Administrator\\app\r\n")}, nil
+				case strings.Contains(line, `cd /d "%USERPROFILE%"`):
+					return MachineResult{Code: 0, Stdout: []byte("C:\\Users\\Administrator\r\n")}, nil
+				default:
+					return MachineResult{Code: 1}, nil
+				}
+			},
+		})
+		r := &CallRouter{Core: src}
+		for _, tc := range []struct {
+			cwd  string
+			want string
+		}{
+			{`C:\Users\Administrator\app`, `C:\Users\Administrator\app`},
+			{"", `C:\Users\Administrator`},
+		} {
+			if _, err := r.CallDirect("workspace.create", obj("label", "win", "cwd", tc.cwd, MachineParam, "server-2022"), 5*time.Second); err != nil {
+				t.Fatalf("workspace.create cwd=%q: %v", tc.cwd, err)
+			}
+			run := h.runs[len(h.runs)-1]
+			if run["on"] != "server-2022" || run["cwd"] != tc.want {
+				t.Fatalf("workspace.create cwd=%q ran %v, want cwd %q", tc.cwd, run, tc.want)
+			}
+			spaces := labelledSpaces(h)
+			if got := ccGet(spaces[len(spaces)-1], "folder"); got != tc.want {
+				t.Fatalf("workspace.create cwd=%q layout folder = %v, want %q", tc.cwd, got, tc.want)
+			}
+		}
+	})
+}
