@@ -4,7 +4,7 @@
 // (t1, p1, w1…) over other work; one ending in "!" doesn't answer, its last
 // state kept. ALMA_DEV_HERDR_GROUP=1 lists by workspace;
 // ALMA_DEV_HERDR_COMPUTER=<pairing id> filters to one computer;
-// ALMA_DEV_HERDR_STYLE=chips|cards|deck|tree picks the workspace style.
+// ALMA_DEV_HERDR_STYLE=title|chips|cards|deck|tree picks the workspace style.
 // ALMA_DEV_HERDR_AGYCRON=1 adds an idle agy chat with a cron job waiting
 // (its loop mark). ALMA_DEV_HERDR_SPLIT=1 shows the app's own home (on a
 // tablet the split view, ALMA_DEV_PANE opening a page beside the list).
@@ -16,6 +16,10 @@
 // computer's first n steps told (all six: 6), still at it.
 // ALMA_DEV_HERDR_PICK=menu|sheet: an open Claude chat's brain menu (model
 // and level) or model sheet, open.
+// ALMA_DEV_HERDR_ICONS=1: a logo was found in alma's folder (w1); the other
+// workspaces wear their letter.
+// ALMA_DEV_HERDR_DONE=<tab>[,…]: those chats are marked Done, the first one
+// last; =none: the computer is too old to keep any (404).
 // ALMA_DEV_HERDR_LAUNCH=<agent>[:menu|:sheet]: a new chat's page for that
 // agent with its brain menu by + (a fixture's models), the menu or the
 // model sheet open.
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import me.yetone.alma.app.AppModel
@@ -51,11 +56,13 @@ fun DevHerdrSurface(app: AppModel) {
     remember {
         Defaults.set("agents.groupByWorkspace", DevFlags.env("ALMA_DEV_HERDR_GROUP") == "1")
         Defaults.set("agents.computer", DevFlags.env("ALMA_DEV_HERDR_COMPUTER") ?: "")
-        Defaults.set("agents.workspaceStyle", DevFlags.env("ALMA_DEV_HERDR_STYLE") ?: "chips")
+        Defaults.set("agents.workspaceStyle", DevFlags.env("ALMA_DEV_HERDR_STYLE") ?: WorkspaceStyle.Title.raw)
         val scope = CoroutineScope(Dispatchers.Main)
         val here = AgentsModel(DevHerdrFixture.Offline("Mac mini"), scope)
         here.devShow(DevHerdrFixture.here())
         if (DevHerdrEcho.on) DevHerdrEcho.onStatus = { here.devShow(DevHerdrFixture.here()) }
+        // ALMA_DEV_HERDR_ARCHIVED=<n>: that many chats are archived.
+        DevFlags.env("ALMA_DEV_HERDR_ARCHIVED")?.toIntOrNull()?.let { here.devArchived(it) }
         // Each chat's work against origin/main: uncommitted, 3 commits
         // ahead, merged, 1 ahead. ALMA_DEV_HERDR_LANDED=none: no marks.
         if (DevFlags.env("ALMA_DEV_HERDR_LANDED") != "none") {
@@ -78,6 +85,8 @@ fun DevHerdrSurface(app: AppModel) {
             val loop = JsonValue.of("prompt" to "Summarize yesterday's commits", "every" to null, "cron" to "0 10 * * *", "next" to next.toDouble(), "runs" to 3, "since" to (System.currentTimeMillis() - 3 * 86_400_000L).toDouble(), "last" to null)
             here.devGoalLoops(JsonValue.of("ongoing" to JsonValue.of("p5" to JsonValue.of("goal" to null, "loop" to loop))))
         }
+        DevHerdrFixture.doneTabs?.let(here::devDone)
+        if (DevFlags.env("ALMA_DEV_HERDR_ICONS") == "1") here.devIcons(mapOf("w1" to DevHerdrFixture.logo()))
         app.devUseAgents(here, asBackend = DevFlags.env("ALMA_DEV_HERDR_RAIL") == "1")
         for ((i, raw) in (DevFlags.env("ALMA_DEV_HERDR_PEERS") ?: "").split(',').filter { it.isNotBlank() }.withIndex()) {
             val offline = raw.endsWith("!")
@@ -156,6 +165,14 @@ fun DevHerdrSurface(app: AppModel) {
 }
 
 internal object DevHerdrFixture {
+    /** A project's logo, as the computer's Alma finds one in its folder. */
+    fun logo(): androidx.compose.ui.graphics.ImageBitmap {
+        val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(0xff2973db.toInt())
+        android.graphics.Canvas(bmp).drawCircle(32f, 32f, 16f, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE })
+        return bmp.asImageBitmap()
+    }
+
     /** What a computer answers for GET /api/herdr/models?agent=: Claude's
      *  short list, or pi's long one grouped by provider. */
     fun launchCatalog(kind: AgentKind): AgentLaunchCatalog = AgentLaunchCatalog.decode(launchJson(kind))!!
@@ -196,9 +213,23 @@ internal object DevHerdrFixture {
     }
 
     /** A computer that never answers: the list shows what it was given. */
+    /** The chats marked Done on the stand-in computer; null: too old. */
+    var doneTabs: Map<String, Instant>? = DevFlags.env("ALMA_DEV_HERDR_DONE").orEmpty().let { set ->
+        if (set == "none") null else set.split(',').filter { it.isNotBlank() }.withIndex().associate { (i, t) -> t to Instant.now().minusSeconds(60L * i) }
+    }
+
     class Offline(override val displayName: String) : Backend {
         override val isEncrypted = false
         override suspend fun request(method: String, path: String, headers: Map<String, String>, body: ByteArray?): HttpResponse {
+            if (path == "/api/herdr/done" && doneTabs != null) {
+                body?.takeIf { method == "PUT" }?.let { JsonValue.parse(it) }?.let { b ->
+                    val tab = b["tab"]?.string.orEmpty()
+                    val at = b["done"]?.double?.let { Instant.ofEpochMilli(it.toLong()) } ?: Instant.now().takeIf { b["done"]?.bool == true }
+                    doneTabs = doneTabs.orEmpty() - tab + listOfNotNull(at?.let { tab to it })
+                }
+                val tabs = JsonValue.Obj(LinkedHashMap(doneTabs.orEmpty().mapValues { JsonValue.Num(it.value.toEpochMilli().toDouble()) }))
+                return HttpResponse(200, mapOf("content-type" to "application/json"), JsonValue.of("tabs" to tabs).encoded())
+            }
             if (path.startsWith("/api/herdr/chat") && path.contains("pane=p3") && DevFlags.env("ALMA_DEV_HERDR_RAIL") == "1") {
                 // A Claude session the computer reads as Opus 5.5 at high.
                 val settings = JsonValue.of("model" to "claude-opus-5-5", "effort" to "high", "contextTokens" to 48200)
@@ -227,6 +258,9 @@ internal object DevHerdrFixture {
                     DevHerdrEcho.sent(text)
                     return HttpResponse(200, mapOf("content-type" to "application/json"), JsonValue.of("result" to JsonValue.of("ok" to true)).encoded())
                 }
+            }
+            if (path == "/api/herdr/queue/take" && DevHerdrEcho.on) {
+                return HttpResponse(200, mapOf("content-type" to "application/json"), DevHerdrEcho.take().encoded())
             }
             // A pane's terminal, in the colours a program prints.
             if (path == "/api/herdr/rpc" && body?.decodeToString()?.contains("pane.read") == true) {

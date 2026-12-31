@@ -63,6 +63,8 @@ type CoreSessionsDeps struct {
 	Windows bool
 	Claude  *CoreClaude
 	Codex   CodexFinder
+	// CodeBuddy knows the CodeBuddys running here; nil for none.
+	CodeBuddy *CoreCodeBuddy
 	// Machines are the other machines, in the order they were met.
 	Machines func() []NamedMachine
 	// ReadPiScreen asks for a terminal's screen (terminal.read); the text
@@ -347,6 +349,11 @@ func (s *CoreSessions) sessionOf(t *jsonx.Object, agent string) *jsonx.Object {
 	if agent == "claude" {
 		return s.d.Claude.ClaudeSessionOf(t)
 	}
+	if agent == "codebuddy" && machine == "" && s.d.CodeBuddy != nil {
+		if id := s.d.CodeBuddy.SessionOf(t); id != "" {
+			return agentSession("codebuddy", "id", id)
+		}
+	}
 	return LabelledSession(t, agent)
 }
 
@@ -574,6 +581,7 @@ func (p *sessPane) kind() string {
 
 func (p *sessPane) codex() herdrtranscript.CodexPane {
 	c := herdrtranscript.CodexPane{PaneID: p.id, Cwd: p.codexCwd, Agent: p.agent, Status: p.status}
+	c.Title, _ = p.t.Val("title").(string)
 	if p.session != nil {
 		a, _ := strAt(p.session, "agent")
 		c.Session = &herdrtranscript.CodexPaneSession{Agent: a, Value: p.value()}
