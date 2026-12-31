@@ -180,6 +180,12 @@ final class AlmaAPI: Sendable {
         DesktopUpdate(try check(await backend.get("/api/update/status")).json)
     }
 
+    /// How the computer's sign-in to the relay stands (GET
+    /// /api/mobile-relay/sign-in); 404 from an Alma before 0.4.3192.
+    func relaySignIn() async throws -> RelaySignIn? {
+        RelaySignIn(try check(await backend.get("/api/mobile-relay/sign-in")).json)
+    }
+
     /// Has the computer's updater look for a new version now (POST
     /// /api/update/check): update-available (its download may start on its
     /// own), update-not-available, update-downloaded, or error with why.
@@ -744,6 +750,37 @@ final class AlmaAPI: Sendable {
     func forgetImage(url: String) {
         guard let disk, let scope, let path = Self.backendImagePath(for: url), Self.isImmutable(path) else { return }
         disk.remove(DiskCache.key(scope, path, ""))
+        disk.remove(DiskCache.key(scope, path, Self.smallCopy))
+    }
+
+    /// The disk cache's version of a picture's small copy, beside "" for the
+    /// picture itself.
+    static let smallCopy = "small"
+
+    /// Whether the computer makes a small copy of the picture at `path`.
+    static func hasSmallCopy(_ path: String) -> Bool {
+        path.hasPrefix("/api/gallery/cache/") || path.hasPrefix("/api/files-abs-binary?")
+            || path.hasPrefix("/api/herdr/image/") || path.hasPrefix("/api/herdr/sent?") || path.hasPrefix("/api/herdr/file?")
+    }
+
+    /// The picture as a chat needs it to draw it `tall` pixels high. A
+    /// computer's screenshot is a megabyte and more, of which a phone shows
+    /// a third, and over the relay all of it was waited for (#707). Opening,
+    /// saving and sharing ask for the picture itself, `imageData`; once that
+    /// is here the chat uses it too. An older computer sends the picture
+    /// whichever is asked for, and it is kept as what it is.
+    func chatImageData(url: String, tall: Int) async throws -> Data {
+        guard tall > 0, !url.hasPrefix("data:"), let path = Self.backendImagePath(for: url), Self.hasSmallCopy(path) else {
+            return try await imageData(url: url)
+        }
+        let ask = path + (path.contains("?") ? "&" : "?") + "preview=\(tall)"
+        guard let scope, let disk, Self.isImmutable(path) else { return try check(await backend.get(ask)).body }
+        let whole = DiskCache.key(scope, path, ""), small = DiskCache.key(scope, path, Self.smallCopy)
+        if let hit = disk.data(for: whole) ?? disk.data(for: small) { return hit }
+        let answer = try check(await backend.get(ask))
+        let isSmall = answer.headers.contains { $0.key.caseInsensitiveCompare("x-alma-preview") == .orderedSame }
+        disk.store(answer.body, for: isSmall ? small : whole)
+        return answer.body
     }
 
     /// Fetch bytes for an image URL the server handed us. Host-local gallery
@@ -826,6 +863,33 @@ final class AlmaAPI: Sendable {
         var path = u.path
         if let q = u.query { path += "?\(q)" }
         return path
+    }
+
+    // MARK: Smart Categories
+
+    func smartCategories() async throws -> SmartCategoriesState {
+        SmartCategoriesState(try check(await backend.get("/api/smart-categories")).json)
+    }
+
+    func classifySmartCategories(mode: String = "incremental", language: String = "") async throws -> SmartCategoriesState {
+        var obj: [String: JSONValue] = ["mode": .string(mode)]
+        if !language.isEmpty { obj["language"] = .string(language) }
+        return SmartCategoriesState(try check(await backend.post("/api/smart-categories/classify", json: .object(obj))).json)
+    }
+
+    func assignSmartCategory(threadId: String, categoryId: String) async throws -> SmartCategoriesState {
+        let body: JSONValue = .object(["assign": .object(["id": .string(threadId), "categoryId": .string(categoryId)])])
+        return SmartCategoriesState(try check(await backend.put("/api/smart-categories", json: body)).json)
+    }
+
+    func renameSmartCategory(id: String, name: String) async throws -> SmartCategoriesState {
+        let body: JSONValue = .object(["rename": .object(["id": .string(id), "name": .string(name)])])
+        return SmartCategoriesState(try check(await backend.put("/api/smart-categories", json: body)).json)
+    }
+
+    func removeSmartCategory(id: String) async throws -> SmartCategoriesState {
+        let body: JSONValue = .object(["remove": .object(["id": .string(id)])])
+        return SmartCategoriesState(try check(await backend.put("/api/smart-categories", json: body)).json)
     }
 }
 

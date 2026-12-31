@@ -146,10 +146,13 @@ func hdsMergeOrder(list []herdr.Conversation) []hdsUnit {
 }
 
 func hdsMergeOrderWithLeads(list []herdr.Conversation, activeLeads map[string]bool) []hdsUnit {
-	return hdsMergeOrderWithLater(list, activeLeads, nil)
+	return hdsMergeOrderPutAway(list, activeLeads, nil, nil)
 }
 
-func hdsMergeOrderWithLater(list []herdr.Conversation, activeLeads map[string]bool, later map[string]int64) []hdsUnit {
+// hdsMergeOrderPutAway puts the snoozed and the ones in Later last, and those
+// in Done, over with, not at all.
+func hdsMergeOrderPutAway(list []herdr.Conversation, activeLeads map[string]bool, later, done map[string]int64) []hdsUnit {
+	_, list = hdsSplitDone(done, list)
 	var agents []herdr.Conversation
 	for _, cv := range list {
 		if cv.Pane.Agent != "" || cv.Pane.SessionAgent != "" {
@@ -251,7 +254,7 @@ func (a *App) hdsMergeUnits() (hdsSel, []hdsUnit, bool) {
 		return hdsSel{}, nil, false
 	}
 	act := sel.Activity.State()
-	units := hdsMergeOrderWithLater(a.hdsConversations(sel, &act, ""), a.hdsActiveHerdrLeads(sel.Host.ID), a.hdsLaterTabs(sel.Host.ID))
+	units := hdsMergeOrderPutAway(a.hdsConversations(sel, &act, ""), a.hdsActiveHerdrLeads(sel.Host.ID), a.hdsLaterTabs(sel.Host.ID), sel.State.DoneTabs)
 	return sel, units, len(units) > 0
 }
 
@@ -319,8 +322,23 @@ func (a *App) hdsMergeSection(c *ui.Context, p *theme.Palette) {
 	s.inMerge, s.mergeFor = true, side
 	defer func() { s.inMerge, s.mergeFor = false, nil }()
 	c.After(time.Minute - time.Duration(now.UnixNano())%time.Minute) // the times move on
-	ui.Column(c.Key("mg-herdr")).Shrink(0).Margin(0, 0, 6.5, 0).Children(func() {
-		if a.hdsFoldHead(c, p, "mg-herdr", "Herdr", len(units), blocked, m.folded) {
+	ui.Column(c.Key("mg-herdr")).Shrink(0).Children(func() {
+		h := sbHeadRow(ui.ButtonBase(c.Key("mg-herdr-head"))).FillWidth().Margin(0, 0, sbHeadUnder(), 0).Label("Herdr") // sidebar_head.go
+		if h.Hovered() {
+			h.Background(sbHoverFill(p))
+		}
+		h.Transition(colorFade(200 * time.Millisecond))
+		h.Children(func() {
+			sbHeadLead(c, p, !m.folded, func() { sbHeadIcon(c, p, luTerminal) })
+			sbHeadName(c, p, "Herdr").Grow(1)
+			if m.folded {
+				if blocked {
+					hdsStatusDot(c, p, herdr.StatusBlocked, "mg-herdr-count")
+				}
+				sbHeadCount(c, p, len(units)).MarginStart(6)
+			}
+		})
+		if h.Clicked() {
 			m.folded = !m.folded
 			hdsPrefFlag(hdsMergeFoldPref, m.folded)
 		}
@@ -372,8 +390,9 @@ func (a *App) hdsMergeSection(c *ui.Context, p *theme.Palette) {
 						})
 					}
 				}
-				col := ui.Column(c.Key("mg-herdr-rows")).Shrink(0).Padding(2, 0, 0, 0)
+				col := ui.Column(c.Key("mg-herdr-rows")).Shrink(0).Padding(0, 0, sbNavSubGap, sbHeadInset())
 				col.Children(func() {
+					sbHeadRule(c, p, sbNavSubGap)
 					if m.all && more > 0 {
 						ui.Scroll(c.Key("mg-herdr-scroll")).FillWidth().MaxHeight(hdsMergeMaxH).Children(func() {
 							ui.Column(c.Key("mg-herdr-in")).FillWidth().Children(list)

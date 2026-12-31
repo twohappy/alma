@@ -99,6 +99,9 @@ func (s *Service) localSnapshot() []byte {
 			data.Set("subagents", subs)
 		}
 	}
+	if r := s.replaces.among(ids); r != nil {
+		data.Set("replacing", r)
+	}
 	out := jsonx.NewObject()
 	out.Set("type", "generating_snapshot")
 	out.Set("data", data)
@@ -151,11 +154,7 @@ func (s *Service) localBroadcast(typ string, data any) {
 	frame.Set("data", data)
 	frame.Set("timestamp", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 	msg := jsonx.Marshal(frame)
-	// The data as Node would see it (a *jsonx.Object, a map or a struct).
-	var obj *jsonx.Object
-	if v, err := jsonx.Parse(jsonx.Marshal(data)); err == nil {
-		obj, _ = jsonx.AsObject(v)
-	}
+	obj := sideEffectData(typ, data)
 	str := func(k string) string {
 		if obj == nil {
 			return ""
@@ -192,6 +191,7 @@ func (s *Service) localBroadcast(typ string, data any) {
 		}
 	}
 	s.outcomes.onThreadEvent(typ, obj, time.Now())
+	s.replaces.onThreadEvent(typ, obj)
 	if ended := s.turnEndLocked(typ, obj); ended != "" && s.OnTurnEnd != nil {
 		go s.OnTurnEnd(ended)
 	}
@@ -206,6 +206,31 @@ func (s *Service) localBroadcast(typ string, data any) {
 		return
 	}
 	s.Channel.Broadcast(msg, nil)
+}
+
+// sideEffectData is an event's data as Node would see it (a *jsonx.Object, a
+// map or a struct), for the side effects. Those of a streaming reply's frames
+// look at nothing but the ids, and such a frame can carry a whole tool
+// output: it isn't written and read once more for them.
+func sideEffectData(typ string, data any) *jsonx.Object {
+	if typ == "message_delta" || typ == "subagent_message_delta" {
+		// A turn's jsjson.Object or a *jsonx.Object.
+		if o, ok := data.(interface{ Get(string) (any, bool) }); ok {
+			ids := jsonx.NewObject()
+			for _, k := range []string{"id", "threadId"} {
+				if v, _ := o.Get(k); v != nil {
+					ids.Set(k, v)
+				}
+			}
+			return ids
+		}
+	}
+	v, err := jsonx.Parse(jsonx.Marshal(data))
+	if err != nil {
+		return nil
+	}
+	obj, _ := jsonx.AsObject(v)
+	return obj
 }
 
 // turnEndLocked is the gate of applyThreadSyncSideEffects' turn-end fan-out:
@@ -252,6 +277,10 @@ type localFrame struct {
 	Data *struct {
 		ThreadID               any `json:"threadId"`
 		ExpectedCronGeneration any `json:"expectedCronGeneration"`
+		// GoesOn: the turn is stopped to go on another way at once (the
+		// answer made again, the waiting messages sent now), not to end
+		// the work.
+		GoesOn any `json:"goesOn"`
 	} `json:"data"`
 }
 
@@ -363,6 +392,19 @@ func (s *Service) attach(st *clientState, id, why string) {
 			s.ctl.Gen.Release(pre.cl.ID, "not sent")
 			if pre.row != nil {
 				log.Printf("[GoTurn] WARN send %s on thread %s: user row %s written, the frame did not reach Node", pre.cl.ID, pre.cl.ThreadID, pre.row.ID)
+			}
+			// idleBuild may have already marked chat_threads.is_generating = 1
+			// and broadcast thread_generating:true before handing back to Node.
+			// Reset it if no other generation owns the thread so the chat never
+			// wedges permanently in a generating state.
+			if tid := pre.cl.ThreadID; tid != "" && !s.ctl.Gen.Running(tid) {
+				rctx, rcancel := context.WithTimeout(context.Background(), controlTimeout)
+				if db := s.ctl.DB; db != nil && db() != nil {
+					_, _ = db().ExecContext(rctx, `UPDATE chat_threads SET is_generating = 0, updated_at = ? WHERE id = ? AND is_generating != 0`,
+						time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), tid)
+				}
+				_ = s.Broadcast(rctx, "thread_generating", map[string]any{"id": tid, "isGenerating": false, "reason": "reset"}, nil)
+				rcancel()
 			}
 		}
 		st.c.Close(websocket.StatusGoingAway, "")

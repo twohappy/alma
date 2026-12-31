@@ -10,7 +10,7 @@ When one agent isn't enough, Alma has two ways to use several:
 - **Boards**: you have a list of separate tasks. Each card is done by one agent and then waits for your review.
 - **Legion**: you have one big task. A squad splits it up: one member plans, some write code, one reviews.
 
-Both are at the top of the agents sidebar (⌘⇧A on a Mac switches to it).
+Both are icons at the bottom of the agents sidebar, beside Settings (⌘⇧A on a Mac switches to it).
 
 ## Boards
 
@@ -31,7 +31,7 @@ From then on the card moves by itself:
 
 If something is missing, send the card back with a note, and the same agent carries on.
 
-With **Auto-run** on, the top card in To do starts by itself. A new board runs up to 5 cards at once. You can change that in the board's settings, or turn it off so that cards start only when you move them.
+With **Auto-run** on, the top card in To do starts by itself. A new board runs up to 5 cards at once. You can change that in the board's settings, or turn it off so that cards start only when you move them. If cards in one repository get in each other's way, turn on **A Git worktree for each card** under Advanced in the board's settings, and each card works in a worktree and a branch of its own.
 
 ## Legion
 
@@ -81,7 +81,8 @@ Once the scout has read the code, the commander shows its plan: the rounds, who 
 - Questions from the squad come first, above the map. Click an answer or write your own; there is no need to look for a chat. If you already answered in the chat, close the question with **×**.
 - When a member's own agent waits for you, to approve a command for example, the button in the squad bar takes you straight to that chat.
 - Click a member to open its chat, give it an order, swap it, send reinforcement or withdraw it. The field at the bottom writes to the commander.
-- **Pause all** stops everyone. **End** closes the operation.
+- **Stop all** ends everyone's current step at once. Nobody works again until you press **Resume**, also after Alma was closed and opened. Stop in the commander's chat does the same.
+- **Pause all** beside it lets everyone finish their current step first. **End** closes the operation.
 - When the cost goes over the budget, the squad stops and asks you. Raise the budget there or in the standing orders and it carries on.
 - When nobody is at work and the operation is not over, Alma reminds the commander after three minutes. If it still does not carry on, you get a message.
 

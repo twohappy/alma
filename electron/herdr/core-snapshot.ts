@@ -123,6 +123,7 @@ const PACKAGES: Record<string, string> = {
     '@openai/codex': 'codex',
     '@mariozechner/pi-coding-agent': 'pi',
     '@earendil-works/pi-coding-agent': 'pi',
+    '@oh-my-pi/pi-coding-agent': 'omp',
     '@google/gemini-cli': 'gemini',
     'opencode-ai': 'opencode',
     '@sourcegraph/amp': 'amp',
@@ -354,10 +355,18 @@ function paneNamesIn(node: LayoutNode | null | undefined, out: Map<string, strin
     return out;
 }
 
-/** What Herdr.app calls a space without a name: where its first terminal is. */
+/** A folder of a Windows computer: a drive's or a share's. */
+const WIN_PLACE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
+/**
+ * What Herdr.app calls a space without a name: where its first terminal is.
+ * By the folder's own kind of path: a Windows computer's workspace went by
+ * its whole path on a Mac (Discord: kars).
+ */
 function placeName(dir: string | null | undefined, home: string): string {
     if (!dir) return '';
     if (dir === home) return '~';
+    if (WIN_PLACE.test(dir)) return path.win32.basename(dir) || dir.replace(/[\\/]+$/, '');
     return path.basename(dir);
 }
 

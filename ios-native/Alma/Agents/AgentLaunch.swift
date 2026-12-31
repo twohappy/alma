@@ -148,7 +148,7 @@ struct AgentLaunch: Equatable, Sendable {
     static func applyPermissionMode(_ mode: String?, to args: [String], agent: AgentKind) -> [String] {
         guard mode == "ask" || mode == "bypass" else { return args }
         var cleaned = args
-        if agent == .claude {
+        if agent == .claude || agent == .codebuddy {
             cleaned = []
             var i = 0
             while i < args.count {
@@ -175,7 +175,7 @@ struct AgentLaunch: Equatable, Sendable {
                         continue
                     }
                 }
-                if a == "--dangerously-skip-permissions" {
+                if a == "--dangerously-skip-permissions" || (agent == .codebuddy && a == "-y") {
                     i += 1
                     continue
                 }
@@ -196,7 +196,7 @@ struct AgentLaunch: Equatable, Sendable {
             }
         }
         switch agent {
-        case .claude, .agy:
+        case .claude, .agy, .codebuddy:
             return cleaned.contains("--dangerously-skip-permissions") ? cleaned : cleaned + ["--dangerously-skip-permissions"]
         case .codex:
             return cleaned.contains("--dangerously-bypass-approvals-and-sandbox") ? cleaned : cleaned + ["--dangerously-bypass-approvals-and-sandbox"]
@@ -822,6 +822,7 @@ struct AgentPickerState: Equatable {
         case "omp": return .omp
         case "grok": return .grok
         case "opencode": return .opencode
+        case "codebuddy": return .codebuddy
         default: return nil
         }
     }
@@ -895,6 +896,14 @@ struct AgentPickerState: Equatable {
             return hit.id
         }
         return nil
+    }
+
+    /// The name a command takes for the model in use. A transcript names a
+    /// gateway's model without its prefix, and Codex's /model knows only the
+    /// listed one (Discord: 尉迟恭).
+    static func listedName(_ model: String?, in l: AgentLaunch?) -> String? {
+        guard let model, let l else { return model }
+        return matchInCatalog(model, in: l) ?? model
     }
 
     /// Unified running-chat picker state for pi, omp, codex, and grok

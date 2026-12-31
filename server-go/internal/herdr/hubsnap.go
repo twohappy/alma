@@ -31,7 +31,7 @@ const (
 var coreAgents = map[string]bool{}
 
 func init() {
-	for _, a := range []string{"claude", "codex", "pi", "opencode", "gemini", "amp", "droid", "cursor", "copilot", "kiro", "agy", "qodercli", "qwen", "kimi", "grok", "hermes", "mastracode", "devin", "cline", "kilo", "omp", "letta", "goose", "crush"} {
+	for _, a := range []string{"claude", "codex", "pi", "opencode", "gemini", "amp", "droid", "cursor", "copilot", "kiro", "agy", "qodercli", "qwen", "kimi", "grok", "hermes", "mastracode", "devin", "cline", "kilo", "omp", "letta", "goose", "crush", "codebuddy"} {
 		coreAgents[a] = true
 	}
 }
@@ -54,6 +54,8 @@ var coreAliases = map[string]string{
 	"kimi-cli":        "kimi",
 	"grok-cli":        "grok",
 	"grok-build":      "grok",
+	"codebuddy-code":  "codebuddy",
+	"cbc":             "codebuddy",
 }
 
 func agentNamed(name string) string {
@@ -73,8 +75,10 @@ var (
 	corePackages  = map[string]string{
 		"@anthropic-ai/claude-code":       "claude",
 		"@openai/codex":                   "codex",
+		"@tencent-ai/codebuddy-code":      "codebuddy",
 		"@mariozechner/pi-coding-agent":   "pi",
 		"@earendil-works/pi-coding-agent": "pi",
+		"@oh-my-pi/pi-coding-agent":       "omp",
 		"@google/gemini-cli":              "gemini",
 		"opencode-ai":                     "opencode",
 		"@sourcegraph/amp":                "amp",
@@ -556,7 +560,12 @@ func resolveSpaceFolder(space *jsonx.Object, terms []*jsonx.Object, home string)
 	return moved, firstCwd
 }
 
-// placeName is core-snapshot.ts placeName (path.basename, posix).
+// winPlace is a folder of a Windows computer: a drive's or a share's.
+var winPlace = lazyre.New(`^(?:[A-Za-z]:[\\/]|\\\\)`)
+
+// placeName is core-snapshot.ts placeName: path.basename, by the folder's
+// own kind of path. A Windows computer's workspace went by its whole path
+// (Discord: kars).
 func placeName(dir any, home string) string {
 	d, _ := dir.(string)
 	if d == "" {
@@ -565,8 +574,12 @@ func placeName(dir any, home string) string {
 	if d == home {
 		return "~"
 	}
-	d = strings.TrimRight(d, "/")
-	if i := strings.LastIndexByte(d, '/'); i >= 0 {
+	seps := "/"
+	if winPlace.MatchString(d) {
+		seps = `\/`
+	}
+	d = strings.TrimRight(d, seps)
+	if i := strings.LastIndexAny(d, seps); i >= 0 {
 		return d[i+1:]
 	}
 	return d

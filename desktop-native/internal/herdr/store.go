@@ -319,7 +319,13 @@ type State struct {
 	Groups map[string]ThreadGroup
 	// Later maps tab ID → unix ms expiry on this host; nil when the host is
 	// an older Alma that doesn't keep Later (the app falls back to local prefs).
-	Later    map[string]int64
+	Later map[string]int64
+	// DoneTabs maps tab ID → unix ms it was marked Done on this host; nil when
+	// the host's Alma keeps none, and nothing offers it.
+	DoneTabs map[string]int64
+	// SmartCategories holds the host's AI-generated session classification state;
+	// nil when the host's Alma does not support smart categories yet.
+	SmartCategories *SmartCategoriesState
 	Restarts map[string]Restart
 	// Archived is how many chats the host's Alma archived (archive.go);
 	// CanArchive is false against an older one, which can't.
@@ -522,6 +528,7 @@ func (s *Store) run(ctx context.Context) {
 	go s.loadPins(ctx)
 	go s.loadGroups(ctx)
 	go s.loadLater(ctx)
+	go s.loadDone(ctx)
 	go s.loadAgents(ctx)
 	delay := time.Second
 	// A socket that just closed redials once straight away before the page
@@ -673,6 +680,10 @@ func (s *Store) apply(j map[string]any) {
 		s.takeGroups(j)
 	case "later":
 		s.takeLater(j)
+	case "done":
+		s.takeDone(j)
+	case "smart_categories":
+		s.takeSmartCategories(j)
 	case "archived":
 		n, _ := jnum(j, "count")
 		s.update(func(st *State) { st.CanArchive, st.Archived = true, n })
@@ -1455,7 +1466,7 @@ func StartArgs(kind AgentKind) []string {
 		return nil
 	}
 	switch kind {
-	case "claude":
+	case "claude", "codebuddy":
 		return []string{"--dangerously-skip-permissions"}
 	case "codex":
 		return []string{"--dangerously-bypass-approvals-and-sandbox"}
@@ -1525,14 +1536,14 @@ func ApplyPermissionMode(agent string, flags []string, mode string) []string {
 	}
 	out := make([]string, 0, len(flags)+2)
 	switch agent {
-	case "claude":
+	case "claude", "codebuddy":
 		for i := 0; i < len(flags); i++ {
 			a := flags[i]
 			if a == "--" {
 				out = append(out, flags[i:]...)
 				break
 			}
-			if a == "--dangerously-skip-permissions" {
+			if a == "--dangerously-skip-permissions" || a == "-y" && agent == "codebuddy" {
 				continue
 			}
 			if a == "--permission-mode" && i+1 < len(flags) {

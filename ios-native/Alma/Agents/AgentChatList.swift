@@ -140,6 +140,7 @@ struct AgentRowEnvironment {
     var arrivals: HerdrArrivals
     var paneID: String
     var computer: String?
+    var machine: String?
     var openURL: OpenURLAction
     var openOnComputer: OpenOnComputer?
     var runs: CommandRuns
@@ -154,6 +155,8 @@ struct AgentRowEnvironment {
     var jumper: CiteJumper
     var openSubagent: (HerdrToolCall) -> Void
     var sendPrompt: (String) -> Void
+    /// Ask in Side Chat; nil where there are none.
+    var sideChatDoor: SideChatDoor?
 
     /// Whether the rows would draw differently. The callbacks call the
     /// page's latest (TranscriptActions), so only their being there counts.
@@ -165,6 +168,7 @@ struct AgentRowEnvironment {
             || handover !== other.handover
             || arrivals !== other.arrivals
             || computer != other.computer
+            || machine != other.machine
             || openOnComputer != other.openOnComputer
             || runs != other.runs
             || cites != other.cites
@@ -174,6 +178,7 @@ struct AgentRowEnvironment {
             || (retry == nil) != (other.retry == nil)
             || (branch == nil) != (other.branch == nil)
             || branching != other.branching
+            || sideChatDoor !== other.sideChatDoor
     }
 }
 
@@ -255,7 +260,9 @@ private struct AgentRowEnvironmentReader: ViewModifier {
             .environment(\.herdrArrivals, env.arrivals)
             .environment(\.openHerdrSubagent, env.openSubagent)
             .environment(\.herdrSendPrompt, env.sendPrompt)
+            .environment(\.sideChatDoor, env.sideChatDoor)
             .environment(\.herdrComputer, env.computer)
+            .environment(\.herdrMachine, env.machine)
             .environment(\.openOnComputer, env.openOnComputer)
             .environment(\.openURL, env.openURL)
             .environment(env.flight)

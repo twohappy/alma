@@ -359,7 +359,7 @@ private struct AgentStepsGroup: View {
                 case .all: steps()
                 case .tail: steps(latest: Self.liveTail)
                 case .line where !live && !images.isEmpty:
-                    ToolResultImages(urls: images.map { HerdrMedia.url(for: $0.url) })
+                    ToolResultImages(refs: images.map(\.url))
                 case .line: EmptyView()
                 }
                 // What the calls sent the user (`alma send file …`), open or not.
@@ -378,7 +378,8 @@ private struct AgentStepsGroup: View {
                 if item.kind == .thinking, latest == nil || thinking {
                     StepThought(
                         text: item.text ?? "",
-                        label: AgentStepsSummary.thoughtLabel(item: item, previousTime: index > 0 ? items[index - 1].time : prevTime, live: thinking)
+                        label: AgentStepsSummary.thoughtLabel(item: item, previousTime: index > 0 ? items[index - 1].time : prevTime, live: thinking),
+                        live: thinking
                     )
                     .environment(\.rowFoldKey, item.id)
                 } else {
@@ -403,6 +404,8 @@ private struct AgentStepsGroup: View {
 private struct StepThought: View {
     let text: String
     let label: String
+    /// The agent is still thinking it.
+    let live: Bool
     @KeptChoice("thought") private var choice
     @Environment(\.activityFolding) private var folding
 
@@ -432,11 +435,7 @@ private struct StepThought: View {
                 // sibling intercepts taps aimed at a compact button directly above it.
                 .zIndex(1)
                 if open {
-                    Text(trimmed)
-                        .font(.footnote)
-                        .italic()
-                        .foregroundStyle(Theme.Text.secondary)
-                        .textSelection(.enabled)
+                    LiveThinking(text: trimmed, live: live, look: .init(font: .footnote, italic: true))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -452,8 +451,9 @@ extension HerdrChatItem {
     /// into one work unit when the run contains at least one tool call.
     var isStepOrThinking: Bool { isStep || kind == .thinking }
 
-    /// The row's images in the order it shows them, for paging in the lightbox.
-    var imageURLs: [String] {
+    /// The row's images in the order it shows them, for paging in the
+    /// lightbox; `machine` as the rows have it (`herdrMachine`).
+    func imageURLs(machine: String?) -> [String] {
         let paths: [String]
         switch kind {
         case .user: paths = images.map(\.url) + HerdrMedia.imagePaths(in: text ?? "")
@@ -461,7 +461,7 @@ extension HerdrChatItem {
         case .tool, .notice: paths = tool?.resultImages.map(\.url) ?? []
         case .thinking, .recap, .teammate: paths = []
         }
-        return paths.map(HerdrMedia.url(for:))
+        return paths.map { HerdrMedia.url(for: $0, machine: machine) }
     }
 }
 
@@ -478,6 +478,7 @@ private struct AssistantText: View {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.herdrQuote) private var quote
     @Environment(\.herdrPaneID) private var paneID
+    @Environment(\.sideChatDoor) private var sideChatDoor
     @Environment(\.herdrArrivals) private var arrivals
     @Environment(\.herdrTurnUsers) private var turnUsers
     @Environment(\.herdrRetry) private var retry
@@ -500,7 +501,7 @@ private struct AssistantText: View {
                 }
             }
             .environment(\.liveTranslatable, true) // Chat/LiveTranslate.swift
-            ForEach(HerdrMedia.imagePaths(in: text), id: \.self) { RemoteImage(url: HerdrMedia.url(for: $0)) }
+            ForEach(HerdrMedia.imagePaths(in: text), id: \.self) { HerdrPicture(ref: $0) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // Markdown only copies a whole block; the sheet picks any part.
@@ -568,7 +569,7 @@ private struct AssistantText: View {
             if let cite = Cite(quoting: s.text, in: shown, selected: s.range, messageId: id, threadId: paneID ?? "") {
                 quote(AgentQuote(cite: cite, text: s.text.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
-        } }) }
+        } }, onAskSide: id.isEmpty ? nil : sideChatDoor?.asks(about: id, in: paneID ?? "", role: .assistant, shown: text)) }
     }
 }
 
@@ -580,6 +581,7 @@ private struct UserBubble: View {
     @Environment(\.herdrCites) private var cites
     @Environment(\.herdrQuote) private var quote
     @Environment(\.herdrPaneID) private var paneID
+    @Environment(\.sideChatDoor) private var sideChatDoor
     /// Rewind to before this message (AgentRewind.swift), where the chat can be.
     @Environment(\.herdrRewind) private var rewind
     /// Edit and Retry (AgentResend.swift): the message again, changed or not.
@@ -597,8 +599,8 @@ private struct UserBubble: View {
             Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 6) {
                 let unwrapped = AgentQueuedStack.display(item.text ?? "")
-                ForEach(item.images, id: \.url) { RemoteImage(url: HerdrMedia.url(for: $0.url), maxHeight: 220) }
-                ForEach(HerdrMedia.imagePaths(in: unwrapped), id: \.self) { RemoteImage(url: HerdrMedia.url(for: $0), maxHeight: 220) }
+                ForEach(item.images, id: \.url) { HerdrPicture(ref: $0.url, maxHeight: 220) }
+                ForEach(HerdrMedia.imagePaths(in: unwrapped), id: \.self) { HerdrPicture(ref: $0, maxHeight: 220) }
                 // What Alma added under a card's task folds under the bubble.
                 let (said, boardContext) = BoardContext.split(unwrapped)
                 if !said.isEmpty {
@@ -686,7 +688,7 @@ private struct UserBubble: View {
                                 if let c = Cite(quoting: s.text, in: shown, selected: s.range, messageId: item.id, threadId: paneID ?? "") {
                                     quote(AgentQuote(cite: c, text: s.text.trimmingCharacters(in: .whitespacesAndNewlines)))
                                 }
-                            } })
+                            } }, onAskSide: item.id.hasPrefix("sending-") ? nil : sideChatDoor?.asks(about: item.id, in: paneID ?? "", role: .user, shown: bodyText))
                         }
                 }
                 if let boardContext { BoardContextFold(context: boardContext) }
@@ -752,7 +754,11 @@ struct AgentQueuedStack: View {
     /// The agent's send-now key: what waits goes in at its next step rather
     /// than after its turn (Discord: xy). nil for an agent without one.
     var sendNow: (() async -> Void)? = nil
+    /// Everything that waits, back in the field to be changed; nil for an
+    /// agent that doesn't give it back.
+    var edit: (() async -> Void)? = nil
     @State private var sending = false
+    @State private var taking = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -766,11 +772,8 @@ struct AgentQueuedStack: View {
                 Label(queued.count == 1 ? "Queued" : "\(queued.count) queued", systemImage: "clock")
                     .contentTransition(.numericText())
                 if let sendNow {
-                    Text(verbatim: "·").foregroundStyle(Theme.Text.tertiary)
-                    Button {
-                        guard !sending else { return }
+                    action("Send now", id: "agent.queued.sendNow") {
                         sending = true
-                        Haptics.selection()
                         Task {
                             await sendNow()
                             // A second press doesn't go out while the first
@@ -778,15 +781,16 @@ struct AgentQueuedStack: View {
                             try? await Task.sleep(for: .seconds(3))
                             sending = false
                         }
-                    } label: {
-                        Text("Send now")
-                            .foregroundStyle(sending ? Theme.Text.tertiary : Theme.Text.primary)
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(sending)
-                    .accessibilityIdentifier("agent.queued.sendNow")
+                }
+                if let edit {
+                    action("Edit", id: "agent.queued.edit") {
+                        taking = true
+                        Task {
+                            await edit()
+                            taking = false
+                        }
+                    }
                 }
             }
             .font(.caption.weight(.medium))
@@ -809,6 +813,25 @@ struct AgentQueuedStack: View {
         .padding(.leading, 48)
         .padding(.horizontal, Theme.Spacing.gutter)
         .animation(reduceMotion ? nil : Motion.snappy, value: queued)
+    }
+
+    /// One at a time: the agent's box holds the words on their way back.
+    @ViewBuilder private func action(_ label: LocalizedStringKey, id: String, _ run: @escaping () -> Void) -> some View {
+        let busy = sending || taking
+        Text(verbatim: "·").foregroundStyle(Theme.Text.tertiary)
+        Button {
+            guard !busy else { return }
+            Haptics.selection()
+            run()
+        } label: {
+            Text(label)
+                .foregroundStyle(busy ? Theme.Text.tertiary : Theme.Text.primary)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityIdentifier(id)
     }
 
     struct Chip: Identifiable, Equatable {
@@ -847,11 +870,7 @@ private struct ThinkingView: View {
             .buttonStyle(.plain)
             .zIndex(1)
             if open {
-                Text(text)
-                    .font(.footnote)
-                    .italic()
-                    .foregroundStyle(Theme.Text.secondary)
-                    .textSelection(.enabled)
+                LiveThinking(text: text, look: .init(font: .footnote, italic: true))
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) { Rectangle().fill(Theme.Surface.separator).frame(width: 2) }
                     .contentShape(Rectangle())
@@ -869,7 +888,11 @@ private struct NoticeView: View {
 
     var body: some View {
         let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if let command = SlashCommand(text) {
+        if let summary = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            // Codex wrote pages for itself when it compacted the context
+            // (X: elespitter): shown when asked for, as in Alma's own chats.
+            CompactionSeam(summary: summary)
+        } else if let command = SlashCommand(text) {
             let run = runs.run[item.id] ?? 1
             if run > 1 {
                 CommandRerunLine(command: command, run: run, time: item.time)
@@ -1107,7 +1130,7 @@ private struct BackgroundEventCard: View {
                         ToolDetail(tool: job)
                     }
                     if !job.resultImages.isEmpty {
-                        ToolResultImages(urls: job.resultImages.map { HerdrMedia.url(for: $0.url) })
+                        ToolResultImages(refs: job.resultImages.map(\.url))
                     }
                 }
                 .transition(.opacity)
@@ -1469,7 +1492,7 @@ struct AgentToolCard: View {
                     .transition(.opacity)
             }
             if !tool.resultImages.isEmpty {
-                ToolResultImages(urls: tool.resultImages.map { HerdrMedia.url(for: $0.url) })
+                ToolResultImages(refs: tool.resultImages.map(\.url))
                 .padding(.leading, Self.indent)
                 .padding(.vertical, 4)
             }
@@ -2142,19 +2165,31 @@ struct AgentFailureRow: View {
     }
 }
 
+/// A picture an agent chat names, read from the computer the chat runs on.
+struct HerdrPicture: View {
+    let ref: String
+    var maxHeight: CGFloat = 260
+    @Environment(\.herdrMachine) private var machine
+
+    var body: some View {
+        RemoteImage(url: HerdrMedia.url(for: ref, machine: machine), maxHeight: maxHeight,
+                    parts: HerdrMedia.fallback(for: ref, machine: machine))
+    }
+}
+
 /// The pictures a tool call got back (a Read of a screenshot): one takes
 /// the column's width, more scroll sideways at one height.
 struct ToolResultImages: View {
-    let urls: [String]
+    let refs: [String]
 
     var body: some View {
-        if urls.count == 1, let url = urls.first {
-            RemoteImage(url: url, maxHeight: 200)
+        if refs.count == 1, let ref = refs.first {
+            HerdrPicture(ref: ref, maxHeight: 200)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
-                    ForEach(urls, id: \.self) { RemoteImage(url: $0, maxHeight: 200) }
+                    ForEach(refs, id: \.self) { HerdrPicture(ref: $0, maxHeight: 200) }
                 }
             }
         }
